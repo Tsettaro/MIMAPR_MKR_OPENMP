@@ -1,16 +1,30 @@
 CXX ?= g++
+CPPFLAGS ?= -Iinclude
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Wpedantic
+LDFLAGS ?=
+LDLIBS ?=
+SOURCES := $(wildcard src/*.cpp)
+SERIAL_OBJECTS := $(patsubst src/%.cpp,build/serial/%.o,$(SOURCES))
+OMP_OBJECTS := $(patsubst src/%.cpp,build/openmp/%.o,$(SOURCES))
 
-lab1: main.cpp
-	$(CXX) $(CXXFLAGS) main.cpp -o lab1
-
-.PHONY: test run clean
-test: lab1
-	./lab1 --self-test
-
-# Explicit assumptions: N=6, conductivity=50, cooling top/bottom, zero-temperature outer arc.
-run: lab1
-	./lab1 --plot
-
+.PHONY: all test benchmark clean
+all: lab1_serial lab1_omp
+lab1_serial: $(SERIAL_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+lab1_omp: $(OMP_OBJECTS)
+	$(CXX) $(CXXFLAGS) -fopenmp $(LDFLAGS) $^ $(LDLIBS) -o $@
+build/serial/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+build/openmp/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fopenmp -MMD -MP -c $< -o $@
+-include $(SERIAL_OBJECTS:.o=.d) $(OMP_OBJECTS:.o=.d)
+test: all
+	./lab1_serial --self-test
+	OMP_NUM_THREADS=4 ./lab1_omp --self-test
+benchmark: all
+	python3 benchmark.py --threads 2
 clean:
-	rm -f lab1
+	rm -rf build
+	rm -f lab1_serial lab1_omp

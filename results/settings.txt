@@ -1,0 +1,14 @@
+N=6
+hole=circle (155,255), R=50 mm
+outer fillet=(350,250), R=150 mm
+lambda=50; c=rho=1
+initial interior T=0
+heated left/right T=100
+hole insulated
+robin=cooling; dT/dn=-1*T
+arc=zero
+output_dt=1 s
+implicit_dt=1 s
+explicit_dt=see statistics.csv
+end=100 s
+substeps_allowed=1
