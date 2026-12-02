@@ -64,52 +64,14 @@ double DirectionalSweep::solve(const Vec& previous, Vec& next) const {
         for (std::size_t i = 0; i < lines_.size(); ++i) {
             const auto& line = lines_[i];
             const auto& equations = line.equations;
-            const auto last = equations.size() - 1;
             // Both boundary values are taken from the input field of this sweep.
             const double firstSource =
                 equations.front().lower * mesh_.temperature(line.lowerBoundary, previous);
             const double lastSource =
                 equations.back().upper * mesh_.temperature(line.upperBoundary, previous);
-            auto rhs = [&](std::size_t j) {
-                double value = previous[equations[j].node];
-                if (j == 0) {
-                    value += firstSource;
-                }
-                if (j == last) {
-                    value += lastSource;
-                }
-                return value;
-            };
-
-            // Thomas forward sweep: use the already factored line matrix.
-            double previousValue = 0.0;
-            for (std::size_t j = 0; j < equations.size(); ++j) {
-                const auto& equation = equations[j];
-                previousValue = (rhs(j) + equation.lower * previousValue) * equation.inversePivot;
-                next[equation.node] = previousValue;
-            }
-            // Back substitution stays within one contiguous segment of the plate.
-            for (std::size_t j = last; j > 0; --j) {
-                const auto& equation = equations[j - 1];
-                next[equation.node] += equation.upperRatio * next[equations[j].node];
-            }
-
-            double rhsNorm = 0.0;
-            double residualNorm = 0.0;
-            for (std::size_t j = 0; j < equations.size(); ++j) {
-                const auto& equation = equations[j];
-                const double r = rhs(j);
-                double error = equation.diagonal * next[equation.node] - r;
-                if (j > 0) {
-                    error -= equation.lower * next[equations[j - 1].node];
-                }
-                if (j < last) {
-                    error -= equation.upper * next[equations[j + 1].node];
-                }
-                rhsNorm += r * r;
-                residualNorm += error * error;
-            }
-            const double residual = std::sqrt(residualNorm) / std::max(1.0, std::sqrt(rhsNorm));
+            const double residual = solveSweepLine(equations.data(), int(equations.size()),
+                                                   firstSource, lastSource,
+                                                   previous.data(), next.data());
             const double checked =
                 std::isfinite(residual) ? residual : std::numeric_limits<double>::infinity();
             maxResidual = std::max(maxResidual, checked);

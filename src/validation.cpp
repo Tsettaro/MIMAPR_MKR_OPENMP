@@ -6,6 +6,53 @@
 #include <iostream>
 #include <stdexcept>
 
+#ifdef LAB1_CUDA
+#include "../include/cuda_solver.hpp"
+
+namespace {
+
+void checkCudaExplicit() {
+    const CSR matrix({{{0, -1.0}}, {{1, -2.0}}});
+    const Vec source{2.0, 4.0};
+    for (int substeps : {1, 2, 3}) {
+        const auto history = runCudaExplicit(matrix, source, 2, substeps, 0.5);
+        for (size_t step = 0; step < history.size(); ++step) {
+            for (size_t i = 0; i < source.size(); ++i) {
+                const double factor = 1.0 + 0.5 * matrix.val[i] / substeps;
+                const double expected = 2.0 * (1.0 - std::pow(factor, int(step) * substeps));
+                const double got = history[step][i];
+                if (!std::isfinite(got) || std::abs(got - expected) > 1e-12)
+                    throw std::runtime_error("CUDA explicit substeps test");
+            }
+        }
+    }
+}
+
+void checkCudaImplicit(const Mesh& mesh) {
+    const DirectionalSweep alongX(mesh, 0), alongY(mesh, 1);
+    constexpr int steps = 4;
+    double residual = 0.0;
+    const auto history = runCudaImplicit(mesh, alongX, alongY, steps, residual);
+    if (history.size() != steps + 1 || !std::isfinite(residual) || residual > 1e-10)
+        throw std::runtime_error("CUDA implicit history or residual test");
+
+    Vec cpu(mesh.n, 0.0), intermediate(mesh.n);
+    for (int step = 0; step <= steps; ++step) {
+        if (step > 0) {
+            alongX.solve(cpu, intermediate);
+            alongY.solve(intermediate, cpu);
+        }
+        for (int i = 0; i < mesh.n; ++i) {
+            const double got = history[step][i];
+            if (!std::isfinite(got) || std::abs(got - cpu[i]) > 1e-10)
+                throw std::runtime_error("CUDA implicit X/Y sweep test");
+        }
+    }
+}
+
+} // namespace
+#endif
+
 void selfTest() {
     Config c;
     if (classify({0, 200}, c).kind != 1 || classify({500, 100}, c).kind != 1 ||
@@ -82,7 +129,14 @@ void selfTest() {
                 }
             }
         }
+#ifdef LAB1_CUDA
+        checkCudaImplicit(m);
+#endif
     }
+#ifdef LAB1_CUDA
+    checkCudaExplicit();
+    std::cout << "PASS: CUDA explicit substeps and implicit X/Y sweeps.\n";
+#endif
     std::cout
         << "PASS: geometry, affine boundary reconstruction, nonuniform Laplacian, X/Y tridiagonal sweeps.\n";
 }

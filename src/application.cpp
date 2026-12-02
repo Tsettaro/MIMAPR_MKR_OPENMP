@@ -174,7 +174,9 @@ int runApplication(int argc, char** argv) try {
     stats.close();
     settings.close();
     const double programSeconds = wallTime() - programStart;
-#ifdef _OPENMP
+#if defined(LAB1_CUDA)
+    const char* mode = "cuda";
+#elif defined(_OPENMP)
     const char* mode = "openmp";
 #else
     const char* mode = "serial";

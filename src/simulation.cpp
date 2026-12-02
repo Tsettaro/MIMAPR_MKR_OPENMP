@@ -2,6 +2,9 @@
 #include "../include/output.hpp"
 #include "../include/solver.hpp"
 #include "../include/timing.hpp"
+#ifdef LAB1_CUDA
+#include "../include/cuda_solver.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -18,8 +21,6 @@ Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
     const bool explicitMethod = method == "explicit";
     std::optional<CSR> l;
     std::vector<DirectionalSweep> sweeps;
-    Vec u(m.n, 0);
-    Vec intermediate;
     std::size_t nonzeros = 0;
     double maxres = 0;
 
@@ -29,7 +30,6 @@ Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
         sweeps.reserve(2);
         sweeps.emplace_back(m, 0);
         sweeps.emplace_back(m, 1);
-        intermediate.resize(m.n);
         nonzeros = sweeps[0].nonzeros() + sweeps[1].nonzeros();
     }
 
@@ -66,6 +66,14 @@ Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
     }
 
     int steps = int(std::llround(c.end / c.dt));
+#ifdef LAB1_CUDA
+    const auto history = explicitMethod
+        ? runCudaExplicit(*l, m.source, steps, sub, c.dt)
+        : runCudaImplicit(m, sweeps[0], sweeps[1], steps, maxres);
+    const Vec& u = history.back();
+#else
+    Vec u(m.n, 0);
+    Vec intermediate(explicitMethod ? 0 : m.n);
     std::vector<Vec> history;
     history.reserve(steps + 1);
     for (int k = 0; k <= steps; ++k) {
@@ -107,6 +115,7 @@ Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
             maxres = std::max(maxres, sweeps[1].solve(intermediate, u));
         }
     }
+#endif
 
     for (int k = 0; k <= steps; ++k) {
         double time = k * c.dt;
