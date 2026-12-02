@@ -19,7 +19,7 @@ lab1_serial: $(SERIAL_OBJECTS)
 lab1_omp: $(OMP_OBJECTS)
 	$(CXX) $(CXXFLAGS) -fopenmp $(LDFLAGS) $^ $(LDLIBS) -o $@
 lab1_cuda: $(CUDA_OBJECTS)
-	$(NVCC) -ccbin $(CXX) $(CUDA_ARCH) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(NVCC) -ccbin $(CXX) $(CUDA_ARCH) -Xcompiler=-pthread $(LDFLAGS) $^ $(LDLIBS) -o $@
 build/serial/%.o: src/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
@@ -28,7 +28,7 @@ build/openmp/%.o: src/%.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fopenmp -MMD -MP -c $< -o $@
 build/cuda/%.o: src/%.cpp
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DLAB1_CUDA -MMD -MP -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread -DLAB1_CUDA -MMD -MP -c $< -o $@
 build/cuda/%.o: src/%.cu
 	@mkdir -p $(@D)
 	$(NVCC) -ccbin $(CXX) $(CPPFLAGS) $(NVCCFLAGS) $(CUDA_ARCH) -MMD -MP -c $< -o $@

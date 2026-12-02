@@ -120,6 +120,10 @@ std::vector<Vec> downloadHistory(const DeviceArray<double>& history, int n, int 
 
 } // namespace
 
+void initializeCuda() {
+    checkCuda(cudaFree(nullptr), "Initialize CUDA");
+}
+
 std::vector<Vec> runCudaExplicit(const CSR& op, const Vec& source, int steps, int substeps, double dt) {
     const int n = int(source.size());
     const DeviceArray<int> offsets(op.ptr), columns(op.col);

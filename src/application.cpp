@@ -6,6 +6,10 @@
 #include "../include/simulation.hpp"
 #include "../include/timing.hpp"
 #include "../include/validation.hpp"
+#ifdef LAB1_CUDA
+#include "../include/cuda_solver.hpp"
+#include <future>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -120,6 +124,10 @@ int runApplication(int argc, char** argv) try {
             << "WARNING: literal +T Robin condition is not passive cooling; h=5,10 does not resolve its 1 mm boundary scale.\n";
     }
 
+#ifdef LAB1_CUDA
+    // Let CUDA initialize while the host writes settings and prepares the first mesh.
+    auto cudaReady = std::async(std::launch::async, initializeCuda);
+#endif
     std::filesystem::create_directories(c.out);
     outline(c.out);
 
@@ -140,6 +148,11 @@ int runApplication(int argc, char** argv) try {
     for (int h : {5, 10}) {
         Mesh m(h, c);
         m.writeMesh(c.out);
+#ifdef LAB1_CUDA
+        if (cudaReady.valid()) {
+            cudaReady.get();
+        }
+#endif
         Vec e = run(m, "explicit", stats);
         Vec im = run(m, "implicit", stats);
         double ma = 0;
