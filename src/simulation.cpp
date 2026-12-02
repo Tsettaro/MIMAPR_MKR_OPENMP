@@ -6,10 +6,25 @@
 #include "../include/cuda_solver.hpp"
 #endif
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+
+namespace {
+
+void appendNumber(std::string& text, double value) {
+    char buffer[32];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value,
+                                      std::chars_format::general, 15);
+    if (result.ec != std::errc{}) {
+        throw std::runtime_error("Cannot format a result value");
+    }
+    text.append(buffer, result.ptr);
+}
+
+} // namespace
 
 Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
     auto start = std::chrono::steady_clock::now();
@@ -117,16 +132,35 @@ Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
     }
 #endif
 
+    std::vector<std::string> coordinates;
+    coordinates.reserve(m.nodes.size());
+    for (const auto& node : m.nodes) {
+        std::string& row = coordinates.emplace_back(" ");
+        appendNumber(row, node.p.x);
+        row += ' ';
+        appendNumber(row, node.p.y);
+        row += ' ';
+    }
+
+    std::string layer;
+    layer.reserve(m.nodes.size() * 32);
     for (int k = 0; k <= steps; ++k) {
         double time = k * c.dt;
         const Vec& saved = history[k];
+        layer.clear();
+        std::string timeColumn;
+        appendNumber(timeColumn, time);
         for (size_t i = 0; i < m.nodes.size(); ++i) {
             double v = m.temperature(int(i), saved);
             if (!std::isfinite(v) || std::abs(v) > 1e100) {
                 throw std::runtime_error("Non-finite/divergent solution");
             }
-            f << time << ' ' << m.nodes[i].p.x << ' ' << m.nodes[i].p.y << ' ' << v << '\n';
+            layer += timeColumn;
+            layer += coordinates[i];
+            appendNumber(layer, v);
+            layer += '\n';
         }
+        f.write(layer.data(), static_cast<std::streamsize>(layer.size()));
         if (std::abs(time - c.plotTime) < eps) {
             writePlot(m, saved, base, c.plotTime);
         }
