@@ -2,3 +2,7 @@ build/
 example_results/
 benchmark_optimized/
 measurement/
+Makefile
+results/
+__pycache__/
+skills/

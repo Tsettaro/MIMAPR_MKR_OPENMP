@@ -1,101 +1,122 @@
-#include "lab1/solver.hpp"
-#include "lab1/timing.hpp"
+#include "../include/solver.hpp"
+#include "../include/mesh.hpp"
+#include "../include/timing.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
-namespace lab1 {
-
 CSR::CSR(const std::vector<Row>& rows) {
-        ptr.push_back(0); diag.resize(rows.size());
-        for(size_t i=0;i<rows.size();++i) {
-            for(auto [j,v]:rows[i]) if(std::abs(v)>1e-15) {
-                col.push_back(j); val.push_back(v); if(j==int(i)) diag[i]=v;
+    ptr.push_back(0);
+    for (const auto& row : rows) {
+        for (auto [column, value] : row) {
+            if (std::abs(value) > 1e-15) {
+                col.push_back(column);
+                val.push_back(value);
             }
-            ptr.push_back(int(col.size()));
         }
+        ptr.push_back(static_cast<int>(col.size()));
     }
+}
 
-Vec CSR::mul(const Vec& x) const {
-        Vec y(x.size(),0);
-        {
-            ForTimer timer;
+DirectionalSweep::DirectionalSweep(const Mesh& mesh, int axis) : mesh_(mesh) {
+    const int lower = 2 * axis;
+    const int upper = lower + 1;
+    const double scale = mesh.c.dt * mesh.c.conductivity;
+    for (int first = 0; first < mesh.n; ++first) {
+        if (mesh.nb[first][lower] < mesh.n) {
+            continue;
+        }
+
+        Line line{mesh.nb[first][lower], 0, {}};
+        double previousRatio = 0.0;
+        int node = first;
+        while (node < mesh.n) {
+            auto [left, center, right] = mesh.axisStencil(node, axis);
+            left *= scale;
+            right *= scale;
+            const double diagonal = 1 - scale * center;
+            const double pivot = diagonal - left * previousRatio;
+            if (!std::isfinite(pivot) || pivot <= 0) {
+                throw std::runtime_error("Invalid pivot in tridiagonal sweep");
+            }
+
+            const int next = mesh.nb[node][upper];
+            const double inversePivot = 1 / pivot;
+            const double upperRatio = next < mesh.n ? right * inversePivot : 0.0;
+            line.equations.push_back({node, left, diagonal, right, inversePivot, upperRatio});
+            previousRatio = upperRatio;
+            node = next;
+        }
+        line.upperBoundary = node;
+        nonzeros_ += 3 * line.equations.size() - 2;
+        lines_.push_back(std::move(line));
+    }
+}
+
+double DirectionalSweep::solve(const Vec& previous, Vec& next) const {
+    double maxResidual = 0.0;
+    {
+        ForTimer timer;
 #ifdef _OPENMP
-#pragma omp parallel for
+#pragma omp parallel for reduction(max:maxResidual)
 #endif
-            for(size_t i=0;i<x.size();++i)
-                for(int k=ptr[i];k<ptr[i+1];++k) y[i]+=val[k]*x[col[k]];
-        }
-        return y;
-    }
+        for (std::size_t i = 0; i < lines_.size(); ++i) {
+            const auto& line = lines_[i];
+            const auto& equations = line.equations;
+            const auto last = equations.size() - 1;
+            // Both boundary values are taken from the input field of this sweep.
+            const double firstSource =
+                equations.front().lower * mesh_.temperature(line.lowerBoundary, previous);
+            const double lastSource =
+                equations.back().upper * mesh_.temperature(line.upperBoundary, previous);
+            auto rhs = [&](std::size_t j) {
+                double value = previous[equations[j].node];
+                if (j == 0) {
+                    value += firstSource;
+                }
+                if (j == last) {
+                    value += lastSource;
+                }
+                return value;
+            };
 
-double dot(const Vec&a,const Vec&b) {
-    double sum=0;
-    {
-        ForTimer timer;
-        for(size_t i=0;i<a.size();++i) sum+=a[i]*b[i];
-    }
-    return sum;
-}
-double norm(const Vec&a) { return std::sqrt(dot(a,a)); }
-// Jacobi-preconditioned BiCGSTAB, with true residual check at convergence.
-int solve(const CSR&A,const Vec&b,Vec&x,double& residual) {
-    Vec ax=A.mul(x),r(b.size()),r0,p(b.size(),0),v(b.size(),0),s(b.size()),z(b.size()),q(b.size());
-    {
-        ForTimer timer;
-        for(size_t i=0;i<b.size();++i) r[i]=b[i]-ax[i];
-    }
-    r0=r; double rhoOld=1,alpha=1,omega=1;
-    double scale=std::max(1.0,norm(b));
-    auto check=[&]() {
-        Vec a=A.mul(x);
-        {
-            ForTimer timer;
-            for(size_t i=0;i<b.size();++i) a[i]-=b[i];
-        }
-        residual=norm(a)/scale;
-        return residual<1e-10;
-    };
-    if(check()) return 0;
-    for(int it=1;it<=5000;++it) {
-        double rho=dot(r0,r);
-        if(std::abs(rho)<1e-290) throw std::runtime_error("BiCGSTAB rho breakdown");
-        double beta=(rho/rhoOld)*(alpha/omega);
-        {
-            ForTimer timer;
-        for(size_t i=0;i<b.size();++i) {p[i]=r[i]+beta*(p[i]-omega*v[i]);z[i]=p[i]/A.diag[i];}
-    }
-        v=A.mul(z); double den=dot(r0,v);
-        if(std::abs(den)<1e-290) throw std::runtime_error("BiCGSTAB alpha breakdown");
-        alpha=rho/den;
-        {
-            ForTimer timer;
-        for(size_t i=0;i<b.size();++i)s[i]=r[i]-alpha*v[i];
-    }
-        if(norm(s)/scale<1e-11) {
-            {
-                ForTimer timer;
-        for(size_t i=0;i<b.size();++i)x[i]+=alpha*z[i];
-    }
-            if(check())return it;
-            throw std::runtime_error("BiCGSTAB true residual too large");
-        }
-        {
-            ForTimer timer;
-        for(size_t i=0;i<b.size();++i)q[i]=s[i]/A.diag[i];
-    }
-        Vec t=A.mul(q); double tt=dot(t,t);
-        if(tt<1e-290)throw std::runtime_error("BiCGSTAB t breakdown");
-        omega=dot(t,s)/tt;
-        {
-            ForTimer timer;
-        for(size_t i=0;i<b.size();++i) {x[i]+=alpha*z[i]+omega*q[i];r[i]=s[i]-omega*t[i];}
-    }
-        if(norm(r)/scale<1e-11 && check())return it;
-        if(std::abs(omega)<1e-290)throw std::runtime_error("BiCGSTAB omega breakdown");
-        rhoOld=rho;
-    }
-    throw std::runtime_error("BiCGSTAB did not converge");
-}
+            // Thomas forward sweep: use the already factored line matrix.
+            double previousValue = 0.0;
+            for (std::size_t j = 0; j < equations.size(); ++j) {
+                const auto& equation = equations[j];
+                previousValue = (rhs(j) + equation.lower * previousValue) * equation.inversePivot;
+                next[equation.node] = previousValue;
+            }
+            // Back substitution stays within one contiguous segment of the plate.
+            for (std::size_t j = last; j > 0; --j) {
+                const auto& equation = equations[j - 1];
+                next[equation.node] += equation.upperRatio * next[equations[j].node];
+            }
 
-} // namespace lab1
+            double rhsNorm = 0.0;
+            double residualNorm = 0.0;
+            for (std::size_t j = 0; j < equations.size(); ++j) {
+                const auto& equation = equations[j];
+                const double r = rhs(j);
+                double error = equation.diagonal * next[equation.node] - r;
+                if (j > 0) {
+                    error -= equation.lower * next[equations[j - 1].node];
+                }
+                if (j < last) {
+                    error -= equation.upper * next[equations[j + 1].node];
+                }
+                rhsNorm += r * r;
+                residualNorm += error * error;
+            }
+            const double residual = std::sqrt(residualNorm) / std::max(1.0, std::sqrt(rhsNorm));
+            const double checked =
+                std::isfinite(residual) ? residual : std::numeric_limits<double>::infinity();
+            maxResidual = std::max(maxResidual, checked);
+        }
+    }
+    if (maxResidual > 1e-10) {
+        throw std::runtime_error("Tridiagonal sweep residual too large");
+    }
+    return maxResidual;
+}

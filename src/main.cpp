@@ -1,5 +1,5 @@
-#include "lab1/application.hpp"
+#include "../include/application.hpp"
 
 int main(int argc, char** argv) {
-    return lab1::runApplication(argc, argv);
+    return runApplication(argc, argv);
 }

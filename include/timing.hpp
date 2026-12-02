@@ -6,8 +6,6 @@
 #include <omp.h>
 #endif
 
-namespace lab1 {
-
 // Lecture slides 4, 8, 12, 21: conditional build, wall clock, parallel and for.
 inline double wallTime() {
 #ifdef _OPENMP
@@ -16,11 +14,11 @@ inline double wallTime() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
 }
+
 extern double solutionForSeconds;
+
 // Created by the calling thread, outside parallel regions. No nested timers.
 struct ForTimer {
-    double start=wallTime();
-    ~ForTimer(){solutionForSeconds+=wallTime()-start;}
+    double start = wallTime();
+    ~ForTimer() { solutionForSeconds += wallTime() - start; }
 };
-
-} // namespace lab1

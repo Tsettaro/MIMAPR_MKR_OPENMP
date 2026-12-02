@@ -9,6 +9,7 @@ robin=cooling; dT/dn=-1*T
 arc=zero
 output_dt=1 s
 implicit_dt=1 s
+implicit_solver=Thomas X/Y sweeps
 explicit_dt=see statistics.csv
 end=100 s
 substeps_allowed=1

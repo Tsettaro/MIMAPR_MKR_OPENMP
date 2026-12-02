@@ -1,7 +1,3 @@
-#include "lab1/timing.hpp"
+#include "../include/timing.hpp"
 
-namespace lab1 {
-
-double solutionForSeconds=0;
-
-} // namespace lab1
+double solutionForSeconds = 0;
