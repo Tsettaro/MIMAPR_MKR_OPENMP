@@ -9,9 +9,7 @@
 #ifdef LAB1_CUDA
 #include "../include/cuda_solver.hpp"
 
-namespace {
-
-void checkCudaExplicit() {
+static void checkCudaExplicit() {
     const CSR matrix({{{0, -1.0}}, {{1, -2.0}}});
     const Vec source{2.0, 4.0};
     for (int substeps : {1, 2, 3}) {
@@ -28,7 +26,7 @@ void checkCudaExplicit() {
     }
 }
 
-void checkCudaImplicit(const Mesh& mesh) {
+static void checkCudaImplicit(const Mesh& mesh) {
     const DirectionalSweep alongX(mesh, 0), alongY(mesh, 1);
     constexpr int steps = 4;
     double residual = 0.0;
@@ -49,8 +47,6 @@ void checkCudaImplicit(const Mesh& mesh) {
         }
     }
 }
-
-} // namespace
 #endif
 
 void selfTest() {

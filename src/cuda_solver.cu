@@ -7,61 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
-namespace {
-
-void checkCuda(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess)
-        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
-}
-
-// Frees GPU memory on a normal return and when a CUDA call fails.
-template<class T>
-class DeviceArray {
-public:
-    explicit DeviceArray(size_t size) : size_(size) {
-        if (size_ > 0)
-            checkCuda(cudaMalloc(&data_, size_ * sizeof(T)), "cudaMalloc");
-    }
-
-    explicit DeviceArray(const std::vector<T>& values) : DeviceArray(values.size()) {
-        if (size_ > 0)
-            checkCuda(cudaMemcpy(data_, values.data(), size_ * sizeof(T), cudaMemcpyHostToDevice),
-                      "Copy input to GPU");
-    }
-
-    ~DeviceArray() { if (data_) cudaFree(data_); }
-    DeviceArray(const DeviceArray&) = delete;
-    DeviceArray& operator=(const DeviceArray&) = delete;
-
-    T* get() const { return data_; }
-
-    std::vector<T> download() const {
-        std::vector<T> result(size_);
-        if (size_ > 0)
-            checkCuda(cudaMemcpy(result.data(), data_, size_ * sizeof(T), cudaMemcpyDeviceToHost),
-                      "Copy result to CPU");
-        return result;
-    }
-
-private:
-    size_t size_;
-    T* data_ = nullptr;
-};
-
-__global__ void explicitStep(int n, const int* offsets, const int* columns, const double* values,
-                             const double* source, double dt, const double* previous, double* next) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n)
-        return;
-
-    double sum = 0.0;
-    for (int j = offsets[i]; j < offsets[i + 1]; ++j)
-        sum += values[j] * previous[columns[j]];
-    next[i] = previous[i] + dt * (sum + source[i]);
-}
+#define THREADS_IMPLICIT 32
+#define THREADS_EXPLICIT 256
 
 struct BoundaryNode {
     int firstWeight, endWeight;
@@ -78,7 +29,32 @@ struct Segment {
     int lowerBoundary, upperBoundary;
 };
 
-__device__ double boundaryTemperature(const BoundaryNode& boundary, const BoundaryWeight* weights,
+static void checkCuda(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+static void freeGpuMemory(std::initializer_list<void*> buffers) {
+    for (void* buffer : buffers) {
+        if (buffer != nullptr) {
+            cudaFree(buffer);
+        }
+    }
+}
+
+static __global__ void explicitStep(int n, const int* offsets, const int* columns, const double* values,
+                             const double* source, double dt, const double* previous, double* next) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+
+    double sum = 0.0;
+    for (int j = offsets[i]; j < offsets[i + 1]; ++j)
+        sum += values[j] * previous[columns[j]];
+    next[i] = previous[i] + dt * (sum + source[i]);
+}
+
+static __device__ double boundaryTemperature(const BoundaryNode& boundary, const BoundaryWeight* weights,
                                       const double* previous) {
     double temperature = boundary.fixedValue;
     for (int i = boundary.firstWeight; i < boundary.endWeight; ++i)
@@ -86,7 +62,7 @@ __device__ double boundaryTemperature(const BoundaryNode& boundary, const Bounda
     return temperature;
 }
 
-__global__ void thomasSweep(int count, const Segment* segments, const SweepEquation* equations,
+static __global__ void thomasSweep(int count, const Segment* segments, const SweepEquation* equations,
                             const BoundaryNode* boundaries, const BoundaryWeight* weights,
                             const double* previous, double* next, double* maxResiduals) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -107,50 +83,82 @@ __global__ void thomasSweep(int count, const Segment* segments, const SweepEquat
         maxResiduals[i] = residual;
 }
 
-std::vector<Vec> downloadHistory(const DeviceArray<double>& history, int n, int steps) {
-    const Vec flat = history.download();
+static std::vector<Vec> downloadHistory(const double* gpuHistory, int n, int steps) {
+    Vec flat((size_t(steps) + 1) * n);
+    if (!flat.empty())
+        checkCuda(cudaMemcpy(flat.data(), gpuHistory, flat.size() * sizeof(double), cudaMemcpyDeviceToHost), "Copy temperature history to CPU");
+
     std::vector<Vec> layers;
     layers.reserve(size_t(steps) + 1);
-    for (int step = 0; step <= steps; ++step) {
+    for (int step = 0; step <= steps; step++) {
         const auto first = flat.begin() + size_t(step) * n;
         layers.emplace_back(first, first + n);
     }
     return layers;
 }
 
-} // namespace
-
 void initializeCuda() {
     checkCuda(cudaFree(nullptr), "Initialize CUDA");
 }
 
 std::vector<Vec> runCudaExplicit(const CSR& op, const Vec& source, int steps, int substeps, double dt) {
-    const int n = int(source.size());
-    const DeviceArray<int> offsets(op.ptr), columns(op.col);
-    const DeviceArray<double> values(op.val), forcing(source), scratch(n);
-    const DeviceArray<double> history((size_t(steps) + 1) * n);
-    constexpr int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
+    int n = source.size();
+    size_t nodeBytes = source.size() * sizeof(double);
+    size_t historyBytes = (size_t(steps) + 1) * nodeBytes;
+    size_t offsetBytes = op.ptr.size() * sizeof(int);
+    size_t columnBytes = op.col.size() * sizeof(int);
+    size_t valueBytes = op.val.size() * sizeof(double);
 
-    {
-        const ForTimer timer;
-        checkCuda(cudaMemset(history.get(), 0, n * sizeof(double)), "Set initial temperature");
-        for (int step = 1; step <= steps; ++step) {
-            const double* previous = history.get() + size_t(step - 1) * n;
-            double* current = history.get() + size_t(step) * n;
+    int* gpuOffsets = nullptr;
+    int* gpuColumns = nullptr;
+    double* gpuValues = nullptr;
+    double* gpuSource = nullptr;
+    double* gpuScratch = nullptr;
+    double* gpuHistory = nullptr;
+    const auto freeBuffers = [&] {
+        freeGpuMemory({gpuHistory, gpuScratch, gpuSource, gpuValues, gpuColumns, gpuOffsets});
+    };
 
-            for (int substep = 1; substep <= substeps; ++substep) {
-                // Alternate the buffers so the last substep writes into the saved layer.
-                double* next = (substeps - substep) % 2 == 0 ? current : scratch.get();
-                explicitStep<<<blocks, threads>>>(n, offsets.get(), columns.get(), values.get(),
-                                                  forcing.get(), dt / substeps, previous, next);
-                checkCuda(cudaGetLastError(), "Launch explicit step");
-                previous = next;
-            }
+    try {
+        // Copy the sparse matrix and source term to the GPU.
+        checkCuda(cudaMalloc(&gpuOffsets, offsetBytes), "Allocate row offsets");
+        checkCuda(cudaMemcpy(gpuOffsets, op.ptr.data(), offsetBytes, cudaMemcpyHostToDevice), "Copy row offsets to GPU");
+        if (!op.col.empty()) {
+            checkCuda(cudaMalloc(&gpuColumns, columnBytes), "Allocate column indices");
+            checkCuda(cudaMalloc(&gpuValues, valueBytes), "Allocate matrix values");
+            checkCuda(cudaMemcpy(gpuColumns, op.col.data(), columnBytes, cudaMemcpyHostToDevice), "Copy column indices to GPU");
+            checkCuda(cudaMemcpy(gpuValues, op.val.data(), valueBytes, cudaMemcpyHostToDevice), "Copy matrix values to GPU");
         }
-        checkCuda(cudaDeviceSynchronize(), "Finish explicit calculation");
+        checkCuda(cudaMalloc(&gpuSource, nodeBytes), "Allocate source term");
+        checkCuda(cudaMemcpy(gpuSource, source.data(), nodeBytes, cudaMemcpyHostToDevice), "Copy source term to GPU");
+        checkCuda(cudaMalloc(&gpuScratch, nodeBytes), "Allocate scratch buffer");
+        checkCuda(cudaMalloc(&gpuHistory, historyBytes), "Allocate temperature history");
+
+        const int blocks = (n + THREADS_EXPLICIT - 1) / THREADS_EXPLICIT;
+        {
+            const ForTimer timer;
+            checkCuda(cudaMemset(gpuHistory, 0, nodeBytes), "Set initial temperature");
+            for (int step = 1; step <= steps; step++) {
+                const double* previous = gpuHistory + size_t(step - 1) * n;
+                double* current = gpuHistory + size_t(step) * n;
+                for (int substep = 1; substep <= substeps; ++substep) {
+                    // The last substep writes into the saved layer.
+                    double* next = (substeps - substep) % 2 == 0 ? current : gpuScratch;
+                    explicitStep<<<blocks, THREADS_EXPLICIT >>>(n, gpuOffsets, gpuColumns, gpuValues, gpuSource, dt / substeps, previous, next);
+                    checkCuda(cudaGetLastError(), "Launch explicit step");
+                    previous = next;
+                }
+            }
+            checkCuda(cudaDeviceSynchronize(), "Finish explicit calculation");
+        }
+
+        auto history = downloadHistory(gpuHistory, n, steps);
+        freeBuffers();
+        return history;
+    } catch (...) {
+        freeBuffers();
+        throw;
     }
-    return downloadHistory(history, n, steps);
 }
 
 std::vector<Vec> runCudaImplicit(const Mesh& mesh, const DirectionalSweep& alongX,
@@ -171,7 +179,7 @@ std::vector<Vec> runCudaImplicit(const Mesh& mesh, const DirectionalSweep& along
     std::vector<BoundaryWeight> weights;
     for (size_t i = mesh.n; i < mesh.nodes.size(); ++i) {
         const Node& node = mesh.nodes[i];
-        const int first = int(weights.size());
+        int first = int(weights.size());
         const bool fixed = fixedTemperature(node.kind);
         if (!fixed) {
             for (auto [index, weight] : node.weights)
@@ -180,41 +188,82 @@ std::vector<Vec> runCudaImplicit(const Mesh& mesh, const DirectionalSweep& along
         boundaries.push_back({first, int(weights.size()), fixed ? node.value : 0.0});
     }
 
-    const DeviceArray<Segment> gpuSegments(segments);
-    const DeviceArray<SweepEquation> gpuEquations(equations);
-    const DeviceArray<BoundaryNode> gpuBoundaries(boundaries);
-    const DeviceArray<BoundaryWeight> gpuWeights(weights);
-    const DeviceArray<double> residuals(segments.size()), intermediate(mesh.n);
-    const DeviceArray<double> history((size_t(steps) + 1) * mesh.n);
-    const int xCount = int(alongX.lines().size()), yCount = int(alongY.lines().size());
-    constexpr int threads = 32;
+    size_t segmentBytes = segments.size() * sizeof(Segment);
+    size_t equationBytes = equations.size() * sizeof(SweepEquation);
+    size_t boundaryBytes = boundaries.size() * sizeof(BoundaryNode);
+    size_t weightBytes = weights.size() * sizeof(BoundaryWeight);
+    size_t residualBytes = segments.size() * sizeof(double);
+    size_t nodeBytes = size_t(mesh.n) * sizeof(double);
+    size_t historyBytes = (size_t(steps) + 1) * nodeBytes;
 
-    {
-        const ForTimer timer;
-        checkCuda(cudaMemset(history.get(), 0, mesh.n * sizeof(double)), "Set initial temperature");
-        checkCuda(cudaMemset(residuals.get(), 0, segments.size() * sizeof(double)), "Set initial residuals");
-        for (int step = 1; step <= steps; ++step) {
-            const double* previous = history.get() + size_t(step - 1) * mesh.n;
-            double* current = history.get() + size_t(step) * mesh.n;
+    Segment* gpuSegments = nullptr;
+    SweepEquation* gpuEquations = nullptr;
+    BoundaryNode* gpuBoundaries = nullptr;
+    BoundaryWeight* gpuWeights = nullptr;
+    double* gpuResiduals = nullptr;
+    double* gpuIntermediate = nullptr;
+    double* gpuHistory = nullptr;
+    const auto freeBuffers = [&] {
+        freeGpuMemory({gpuHistory, gpuIntermediate, gpuResiduals, gpuWeights,
+                       gpuBoundaries, gpuEquations, gpuSegments});
+    };
 
-            // Both launches use the default CUDA stream, so Y starts after X is done.
-            thomasSweep<<<(xCount + threads - 1) / threads, threads>>>(
-                xCount, gpuSegments.get(), gpuEquations.get(), gpuBoundaries.get(),
-                gpuWeights.get(), previous, intermediate.get(), residuals.get());
-            checkCuda(cudaGetLastError(), "Launch X sweep");
-
-            thomasSweep<<<(yCount + threads - 1) / threads, threads>>>(
-                yCount, gpuSegments.get() + xCount, gpuEquations.get(), gpuBoundaries.get(),
-                gpuWeights.get(), intermediate.get(), current, residuals.get() + xCount);
-            checkCuda(cudaGetLastError(), "Launch Y sweep");
+    try {
+        // Copy the sweep coefficients and boundary conditions to the GPU.
+        checkCuda(cudaMalloc(&gpuSegments, segmentBytes), "Allocate sweep segments");
+        checkCuda(cudaMemcpy(gpuSegments, segments.data(), segmentBytes, cudaMemcpyHostToDevice),
+                  "Copy sweep segments to GPU");
+        checkCuda(cudaMalloc(&gpuEquations, equationBytes), "Allocate sweep equations");
+        checkCuda(cudaMemcpy(gpuEquations, equations.data(), equationBytes, cudaMemcpyHostToDevice),
+                  "Copy sweep equations to GPU");
+        checkCuda(cudaMalloc(&gpuBoundaries, boundaryBytes), "Allocate boundary nodes");
+        checkCuda(cudaMemcpy(gpuBoundaries, boundaries.data(), boundaryBytes, cudaMemcpyHostToDevice),
+                  "Copy boundary nodes to GPU");
+        if (!weights.empty()) {
+            checkCuda(cudaMalloc(&gpuWeights, weightBytes), "Allocate boundary weights");
+            checkCuda(cudaMemcpy(gpuWeights, weights.data(), weightBytes, cudaMemcpyHostToDevice),
+                      "Copy boundary weights to GPU");
         }
-        checkCuda(cudaDeviceSynchronize(), "Finish implicit calculation");
-    }
+        checkCuda(cudaMalloc(&gpuResiduals, residualBytes), "Allocate residuals");
+        checkCuda(cudaMalloc(&gpuIntermediate, nodeBytes), "Allocate intermediate layer");
+        checkCuda(cudaMalloc(&gpuHistory, historyBytes), "Allocate temperature history");
 
-    for (double residual : residuals.download()) {
-        if (!std::isfinite(residual) || residual > 1e-10)
-            throw std::runtime_error("Tridiagonal sweep residual too large");
-        maxResidual = std::max(maxResidual, residual);
+        const int xCount = int(alongX.lines().size()), yCount = int(alongY.lines().size());
+        {
+            ForTimer timer;
+            checkCuda(cudaMemset(gpuHistory, 0, nodeBytes), "Set initial temperature");
+            checkCuda(cudaMemset(gpuResiduals, 0, residualBytes), "Set initial residuals");
+            for (int step = 1; step <= steps; ++step) {
+                const double* previous = gpuHistory + size_t(step - 1) * mesh.n;
+                double* current = gpuHistory + size_t(step) * mesh.n;
+
+                // Both kernels use the same stream, so the X sweep finishes before Y.
+                thomasSweep<<<(xCount + THREADS_IMPLICIT - 1) / THREADS_IMPLICIT, THREADS_IMPLICIT >>>(
+                    xCount, gpuSegments, gpuEquations, gpuBoundaries,
+                    gpuWeights, previous, gpuIntermediate, gpuResiduals);
+                checkCuda(cudaGetLastError(), "Launch X sweep");
+
+                thomasSweep<<<(yCount + THREADS_IMPLICIT - 1) / THREADS_IMPLICIT, THREADS_IMPLICIT >>>(
+                    yCount, gpuSegments + xCount, gpuEquations, gpuBoundaries,
+                    gpuWeights, gpuIntermediate, current, gpuResiduals + xCount);
+                checkCuda(cudaGetLastError(), "Launch Y sweep");
+            }
+            checkCuda(cudaDeviceSynchronize(), "Finish implicit calculation");
+        }
+
+        Vec residuals(segments.size());
+        checkCuda(cudaMemcpy(residuals.data(), gpuResiduals, residualBytes, cudaMemcpyDeviceToHost), "Copy residuals to CPU");
+        for (double residual : residuals) {
+            if (!std::isfinite(residual) || residual > 1e-10)
+                throw std::runtime_error("Tridiagonal sweep residual too large");
+            maxResidual = std::max(maxResidual, residual);
+        }
+
+        auto history = downloadHistory(gpuHistory, mesh.n, steps);
+        freeBuffers();
+        return history;
+    } catch (...) {
+        freeBuffers();
+        throw;
     }
-    return downloadHistory(history, mesh.n, steps);
 }

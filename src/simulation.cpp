@@ -12,9 +12,7 @@
 #include <optional>
 #include <stdexcept>
 
-namespace {
-
-void appendNumber(std::string& text, double value) {
+static void appendNumber(std::string& text, double value) {
     char buffer[32];
     const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value,
                                       std::chars_format::general, 15);
@@ -23,8 +21,6 @@ void appendNumber(std::string& text, double value) {
     }
     text.append(buffer, result.ptr);
 }
-
-} // namespace
 
 Vec run(const Mesh& m, const std::string& method, std::ofstream& stats) {
     auto start = std::chrono::steady_clock::now();
